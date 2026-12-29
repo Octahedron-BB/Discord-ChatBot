@@ -96,6 +96,17 @@ class MemoryManager:
 
     @staticmethod
     def _split_into_sessions(messages: list[dict]) -> list[list[dict]]:
+        # Ensure descending exports (e.g., Discord official Data Package) are sorted oldest -> newest
+        valid_ts = [m["_ts"] for m in messages if m.get("_ts") is not None]
+        if len(valid_ts) >= 2:
+            first_cmp = valid_ts[0].replace(tzinfo=None)
+            last_cmp = valid_ts[-1].replace(tzinfo=None)
+            if first_cmp > last_cmp:
+                messages = sorted(
+                    messages,
+                    key=lambda m: (m.get("_ts") is None, m["_ts"].replace(tzinfo=None) if m.get("_ts") else datetime.min),
+                )
+
         split_seconds = getattr(config, "SESSION_SPLIT_TIME", 1800)
         sessions = []
         current_session = []
@@ -110,7 +121,7 @@ class MemoryManager:
             }
             if last_ts is not None and ts is not None:
                 try:
-                    gap = (ts - last_ts).total_seconds()
+                    gap = (ts.replace(tzinfo=None) - last_ts.replace(tzinfo=None)).total_seconds()
                     if gap > split_seconds and current_session:
                         sessions.append(current_session)
                         current_session = []
@@ -128,7 +139,7 @@ class MemoryManager:
     # Discord Chat Parsers
     # ------------------------------------------------------------------
     @classmethod
-    def parse_discord_exporter_json(cls, data: dict) -> list[list[dict]]:
+    def parse_discord_exporter_json(cls, data: dict, after_date: str = "") -> list[list[dict]]:
         """Parse DiscordChatExporter JSON format ({'messages': [...]})."""
         raw_messages = data.get("messages", []) or []
         aliases = getattr(config, "FRIEND_ALIASES", {}) or {}
@@ -139,6 +150,12 @@ class MemoryManager:
                 continue
             author = msg.get("author") or {}
             if author.get("isBot"):
+                continue
+
+            raw_ts = msg.get("timestamp") or ""
+            dt = cls._parse_iso_timestamp(raw_ts)
+            time_str = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else str(raw_ts)[:19]
+            if after_date and time_str and time_str <= after_date:
                 continue
 
             aid = str(author.get("id") or "")
@@ -154,53 +171,51 @@ class MemoryManager:
             if not text:
                 continue
 
-            raw_ts = msg.get("timestamp") or ""
-            dt = cls._parse_iso_timestamp(raw_ts)
-            time_str = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else str(raw_ts)[:19]
             parsed.append({"role": role, "text": text, "time": time_str, "_ts": dt})
 
         return cls._split_into_sessions(parsed)
 
     @classmethod
-    def parse_discord_official_export(cls, raw_text: str, filename: str = "") -> list[list[dict]]:
+    def parse_discord_official_export(cls, raw_text: str, filename: str = "", after_date: str = "") -> list[list[dict]]:
         """Parse Discord official Data Package messages.json or messages.csv."""
         parsed = []
         fname_lower = (filename or "").lower()
 
         if fname_lower.endswith(".csv") or raw_text.lstrip().startswith(("ID,Timestamp,Contents", "\ufeffID,Timestamp,Contents")):
             reader = csv.DictReader(io.StringIO(raw_text.lstrip("\ufeff")))
-            for row in reader:
-                contents = row.get("Contents") or ""
-                att_raw = (row.get("Attachments") or "").strip()
-                attachments = [a.strip() for a in att_raw.split(",") if a.strip()] if att_raw else []
-                text = cls._clean_discord_text(contents, attachments=attachments)
-                if not text:
-                    continue
-                raw_ts = row.get("Timestamp") or ""
-                dt = cls._parse_iso_timestamp(raw_ts)
-                time_str = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else str(raw_ts)[:19]
-                parsed.append({"role": "me", "text": text, "time": time_str, "_ts": dt})
+            rows = list(reader)
         else:
             data = json.loads(raw_text)
-            if isinstance(data, list):
-                for row in data:
-                    if not isinstance(row, dict):
-                        continue
-                    contents = row.get("Contents") or ""
-                    att_raw = row.get("Attachments") or ""
-                    if isinstance(att_raw, str):
-                        attachments = [a.strip() for a in att_raw.split(",") if a.strip()]
-                    elif isinstance(att_raw, list):
-                        attachments = att_raw
-                    else:
-                        attachments = []
-                    text = cls._clean_discord_text(contents, attachments=attachments)
-                    if not text:
-                        continue
-                    raw_ts = row.get("Timestamp") or ""
-                    dt = cls._parse_iso_timestamp(raw_ts)
-                    time_str = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else str(raw_ts)[:19]
-                    parsed.append({"role": "me", "text": text, "time": time_str, "_ts": dt})
+            rows = data if isinstance(data, list) else []
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            contents = (row.get("Contents") or "").strip()
+            if contents.startswith(("!", "！")):
+                continue
+            att_raw = row.get("Attachments") or ""
+            if isinstance(att_raw, str):
+                attachments = [a.strip() for a in att_raw.split(",") if a.strip()] if att_raw.strip() else []
+            elif isinstance(att_raw, list):
+                attachments = att_raw
+            else:
+                attachments = []
+            text = cls._clean_discord_text(contents, attachments=attachments)
+            if not text:
+                continue
+            raw_ts = row.get("Timestamp") or ""
+            dt = cls._parse_iso_timestamp(raw_ts)
+            time_str = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else str(raw_ts)[:19]
+            if after_date and time_str and time_str <= after_date:
+                continue
+            parsed.append({"role": "me", "text": text, "time": time_str, "_ts": dt})
+
+        # Sort chronologically ascending (oldest -> newest)
+        if parsed:
+            parsed.sort(
+                key=lambda m: (m.get("_ts") is None, m["_ts"].replace(tzinfo=None) if m.get("_ts") else datetime.min)
+            )
 
         return cls._split_into_sessions(parsed)
 
@@ -372,7 +387,14 @@ class MemoryManager:
             "new_ids": new_ids,
         }
 
-    def ingest_file(self, file_path: str, filename: str = None, source_tag: str = "discord_ingest") -> dict:
+    def ingest_file(
+        self,
+        file_path: str,
+        filename: str = None,
+        source_tag: str = "discord_ingest",
+        after_date: str = "",
+        update_context: bool = True,
+    ) -> dict:
         """Auto-detect Discord export format and incrementally ingest into ChromaDB."""
         name = filename or os.path.basename(file_path)
         with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
@@ -387,10 +409,10 @@ class MemoryManager:
                 parsed_json = json.loads(raw_text)
                 if isinstance(parsed_json, dict) and "messages" in parsed_json:
                     fmt = "discord_exporter_json"
-                    sessions = self.parse_discord_exporter_json(parsed_json)
+                    sessions = self.parse_discord_exporter_json(parsed_json, after_date=after_date)
                 elif isinstance(parsed_json, list):
                     fmt = "discord_official_json"
-                    sessions = self.parse_discord_official_export(raw_text, name)
+                    sessions = self.parse_discord_official_export(raw_text, name, after_date=after_date)
                 else:
                     fmt = "plain_text"
                     sessions = self.parse_plain_chat_text(raw_text)
@@ -399,12 +421,12 @@ class MemoryManager:
                 sessions = self.parse_plain_chat_text(raw_text)
         elif name.lower().endswith(".csv") or stripped.startswith("ID,Timestamp,Contents"):
             fmt = "discord_official_csv"
-            sessions = self.parse_discord_official_export(raw_text, name)
+            sessions = self.parse_discord_official_export(raw_text, name, after_date=after_date)
         else:
             fmt = "plain_text"
             sessions = self.parse_plain_chat_text(raw_text)
 
-        stats = self.ingest_sessions(sessions, source_tag=source_tag, update_context=True)
+        stats = self.ingest_sessions(sessions, source_tag=source_tag, update_context=update_context)
         stats["format"] = fmt
         return stats
 
