@@ -8,6 +8,7 @@ import torch
 import asyncio
 from sentence_transformers import SentenceTransformer
 from brain import ChatBrain
+from memory_manager import MemoryManager
 from datetime import datetime, timedelta
 import config
 
@@ -81,6 +82,7 @@ class DiscordTwin:
         self.target_user = target_user or getattr(config, 'TARGET_USER_NAME', 'me')
         self.friend_name = friend_name or getattr(config, 'DEFAULT_FRIEND_NAME', 'friend')
         self.conversation_buffer = []
+        self.memory = MemoryManager(self.db, self.embed_model, self.brain)
 
     def get_persona(self):
         persona = getattr(config, 'PERSONA', '').strip()
@@ -111,13 +113,20 @@ class DiscordTwin:
         emb = self.embed_model.encode([query_text], normalize_embeddings=True).tolist()
 
         try:
-            results = self.db.query(query_embeddings=emb, n_results=8)
-            documents = results.get('documents', [[]])[0]
+            results = self.db.query(
+                query_embeddings=emb,
+                n_results=10,
+                include=["documents", "metadatas"],
+            )
+            documents = (results.get('documents') or [[]])[0]
+            metadatas = (results.get('metadatas') or [[]])[0]
 
-            examples = []
+            gold_examples = []
+            normal_examples = []
             seen = set()
-            for doc in documents:
-                clean = doc.replace("passage: ", "").strip()
+
+            for idx, doc in enumerate(documents):
+                clean = (doc or "").replace("passage: ", "").strip()
                 if not clean or clean in seen:
                     continue
                 seen.add(clean)
@@ -137,12 +146,19 @@ class DiscordTwin:
                     else:
                         formatted_lines.append(f"{self.target_user}: \"{line}\"")
 
-                if formatted_lines:
-                    examples.append("\n".join(formatted_lines[:5]))
-                    if len(examples) >= 4:
-                        break
+                if not formatted_lines:
+                    continue
 
-            return examples
+                formatted = "\n".join(formatted_lines[:5])
+                meta = metadatas[idx] if idx < len(metadatas) and isinstance(metadatas[idx], dict) else {}
+                if meta.get("source") == "gold_example":
+                    gold_examples.append(formatted)
+                else:
+                    normal_examples.append(formatted)
+
+            # Prioritize up to 2 user-approved gold examples + normal examples, max 4 total
+            selected = gold_examples[:2] + normal_examples
+            return selected[:4]
         except Exception as e:
             print(f"⚠️ Few-shot memory retrieval failed: {e}")
             return []
@@ -178,11 +194,21 @@ class DiscordTwin:
 
         current_mood = self.get_current_mood(a_message)
 
+        recent_ctx = self.memory.load_recent_context()
+        recent_ctx_block = ""
+        if recent_ctx:
+            recent_ctx_block = f"\n[你近期的状态与新鲜事（自然知情即可，不必硬提）]:\n---\n{recent_ctx}\n---\n"
+
+        rules_text = self.memory.get_rules_prompt_block()
+        rules_block = ""
+        if rules_text:
+            rules_block = f"\n[历史反馈总结的表达注意事项（严格遵守）]:\n---\n{rules_text}\n---\n"
+
         final_prompt = f"""
 {persona_text}
 
 [当前状态/心境]: {current_mood}
-
+{recent_ctx_block}{rules_block}
 {few_shot_block}
 {context_block}
 [当前对话]:
@@ -275,6 +301,8 @@ class DiscordTwin:
             if h.get("title"):
                 avoid_items.append(h["title"][:24])
         avoid_block = "、".join(avoid_items) if avoid_items else "无"
+        recent_ctx = self.memory.load_recent_context()
+        recent_ctx_section = f"\n[角色近期近况与新兴趣（优先参考）]:\n{recent_ctx}\n" if recent_ctx else ""
 
         prompt = f"""
 你正在为一个真实群友角色挑选今天刷手机时可能会感兴趣的新鲜话题搜索词。
@@ -283,7 +311,7 @@ class DiscordTwin:
 
 [角色人设]:
 {persona_text}
-
+{recent_ctx_section}
 [随机抽样的几段过往聊天记忆（仅作兴趣参考，不要直接照抄）]:
 {memories_block}
 
@@ -414,6 +442,9 @@ class DiscordTwin:
                 "- 像刷手机看到一条消息顺手在群里提一嘴，结合自己的兴趣或过往记忆自然开聊，输出 1~3 行短消息（每行最多 35 个字）。"
             )
 
+        rules_text = self.memory.get_rules_prompt_block()
+        rules_section = f"\n[历史反馈总结的表达注意事项（严格遵守）]:\n{rules_text}\n" if rules_text else ""
+
         prompt = f"""
 {persona_text}
 
@@ -424,7 +455,7 @@ class DiscordTwin:
 来源：{selected.get('source', '未知')} | 日期：{selected.get('date', '未知')}
 内容摘要：{selected.get('summary', '')}
 ---
-{memory_block}
+{memory_block}{rules_section}
 【发言要求（严格遵守）】：
 1. {link_rule}
 2. 若记忆里确实有相关内容或以前聊过的梗，可以极自然地顺嘴提一下；如果记忆与新闻不太相关，就只模仿记忆里的简短说话节奏，**绝对不要硬凑八竿子打不着的旧账**。

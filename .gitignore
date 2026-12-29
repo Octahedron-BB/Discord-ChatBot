@@ -117,6 +117,11 @@ dmypy.json
 # Vector database (generated data)
 discord_memory_db/
 proactive_history.json
+inbox_chats/
+recent_context.md
+learned_rules.json
+bot_reply_history.json
+feedback_store.json
 *.sqlite3
 
 # Chat data & personal logs (contains private information)

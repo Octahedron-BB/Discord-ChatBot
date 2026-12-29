@@ -78,6 +78,16 @@ PROACTIVE_SHARE_LINK_PROBABILITY = float(os.getenv("PROACTIVE_SHARE_LINK_PROBABI
 PROACTIVE_NEWS_DAYS = int(os.getenv("PROACTIVE_NEWS_DAYS", "3"))  # recency window in days
 PROACTIVE_HISTORY_PATH = os.getenv("PROACTIVE_HISTORY_PATH", os.path.join(BASE_DIR, "proactive_history.json"))
 
+# Continual Learning & Feedback Loop
+OWNER_DISCORD_ID = int(os.getenv("OWNER_DISCORD_ID", "0") or 0)
+OWNER_NAMES = [n.strip() for n in os.getenv("OWNER_NAMES", "").split(",") if n.strip()]
+INBOX_CHATS_DIR = os.getenv("INBOX_CHATS_DIR", os.path.join(BASE_DIR, "inbox_chats"))
+INBOX_SCAN_INTERVAL = int(os.getenv("INBOX_SCAN_INTERVAL", "60"))
+RECENT_CONTEXT_PATH = os.getenv("RECENT_CONTEXT_PATH", os.path.join(BASE_DIR, "recent_context.md"))
+LEARNED_RULES_PATH = os.getenv("LEARNED_RULES_PATH", os.path.join(BASE_DIR, "learned_rules.json"))
+REPLY_HISTORY_PATH = os.getenv("REPLY_HISTORY_PATH", os.path.join(BASE_DIR, "bot_reply_history.json"))
+PASSIVE_LEARN_CHANNEL_IDS = [int(x.strip()) for x in os.getenv("PASSIVE_LEARN_CHANNEL_IDS", "").split(",") if x.strip()]
+
 # Vector DB Configuration
 DB_PATH = os.getenv("DB_PATH", os.path.join(BASE_DIR, "discord_memory_db"))
 WINDOW_SIZE = 5
