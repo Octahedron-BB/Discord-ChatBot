@@ -116,6 +116,7 @@ dmypy.json
 # Project specific ignores
 # Vector database (generated data)
 discord_memory_db/
+proactive_history.json
 *.sqlite3
 
 # Chat data & personal logs (contains private information)

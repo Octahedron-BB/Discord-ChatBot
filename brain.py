@@ -1,5 +1,9 @@
 import os
+import re
 import sys
+import json
+import httpx
+from datetime import datetime, timedelta
 import config
 from config import update_env_value
 
@@ -271,6 +275,236 @@ class ChatBrain:
         except Exception as e:
             print(f"⚠️ Query expansion with {self.provider} ({self.model_id}) failed: {e}")
             return f"query: {user_input}"
+
+    @staticmethod
+    def _clean_url(url: str) -> str:
+        """Normalize and validate an article URL, removing trailing chunk fragment anchors."""
+        if not url or not isinstance(url, str):
+            return ""
+        cleaned = url.strip()
+        cleaned = re.sub(r'#\d+$', '', cleaned)
+        if not cleaned.startswith(("http://", "https://")):
+            return ""
+        if "vertexaisearch.cloud.google.com" in cleaned:
+            return ""
+        return cleaned
+
+    @classmethod
+    def _resolve_redirect_url(cls, url: str) -> str:
+        """Resolve Google Vertex grounding redirect URLs to their real target URL."""
+        if not url or not isinstance(url, str):
+            return ""
+        raw = url.strip()
+        if "vertexaisearch.cloud.google.com/grounding-api-redirect/" in raw:
+            try:
+                with httpx.Client(timeout=6.0, follow_redirects=False) as client:
+                    resp = client.head(raw)
+                    loc = resp.headers.get("location", "")
+                    if not loc:
+                        resp = client.get(raw)
+                        loc = resp.headers.get("location", "")
+                    return cls._clean_url(loc)
+            except Exception as e:
+                print(f"⚠️ [Search] Failed to resolve redirect URL: {e}")
+                return ""
+        return cls._clean_url(raw)
+
+    @staticmethod
+    def _parse_json_array(raw_text: str) -> list:
+        """Defensively extract a JSON list from LLM text output."""
+        if not raw_text:
+            return []
+        text = raw_text.strip()
+        # Strip markdown code fences if present
+        text = re.sub(r'^```(?:json)?\s*', '', text, flags=re.IGNORECASE)
+        text = re.sub(r'\s*```$', '', text).strip()
+        try:
+            data = json.loads(text)
+            return data if isinstance(data, list) else []
+        except Exception:
+            pass
+        match = re.search(r'\[[\s\S]*\]', text)
+        if match:
+            try:
+                data = json.loads(match.group(0))
+                return data if isinstance(data, list) else []
+            except Exception:
+                pass
+        return []
+
+    def search_web(self, query: str, count: int = 5, days: int = 3) -> list[dict]:
+        """
+        Search the live web using the active provider (DeepSeek or Gemini).
+        Returns normalized items: {"title", "summary", "url", "date", "source"}.
+        """
+        if self.provider == 'gemini':
+            return self._search_gemini(query, count=count, days=days)
+        return self._search_deepseek(query, count=count, days=days)
+
+    def _search_deepseek(self, query: str, count: int = 5, days: int = 3) -> list[dict]:
+        """Primary: DeepSeek standalone /v1/tools/search API. Fallback: deepseek_web_search chat tool."""
+        endpoint = f"{self.base_url.rstrip('/')}/v1/tools/search"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        after_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        attempts = [f"{query} after:{after_date}"]
+        if days < 7:
+            wider_date = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+            attempts.append(f"{query} after:{wider_date}")
+        else:
+            attempts.append(query)
+
+        api_failed = False
+        for q in attempts:
+            try:
+                resp = httpx.post(
+                    endpoint,
+                    headers=headers,
+                    json={"query": q, "count": count},
+                    timeout=15.0,
+                )
+                if resp.status_code != 200:
+                    print(f"⚠️ [DeepSeek Search API] HTTP {resp.status_code}: {resp.text[:200]}")
+                    api_failed = True
+                    break
+                data = resp.json()
+                raw_results = data.get("results", []) or []
+                if raw_results:
+                    normalized = []
+                    for item in raw_results:
+                        title = (item.get("title") or "").strip()
+                        summary = (item.get("summary") or "").strip().replace("\n", " ")
+                        if len(summary) > 350:
+                            summary = summary[:350] + "..."
+                        url = self._clean_url(item.get("url") or "")
+                        date_str = (item.get("date") or "")[:10]
+                        source = (item.get("site_name") or "").strip()
+                        if title:
+                            normalized.append({
+                                "title": title,
+                                "summary": summary,
+                                "url": url,
+                                "date": date_str,
+                                "source": source,
+                            })
+                    if normalized:
+                        return normalized
+            except Exception as e:
+                print(f"⚠️ [DeepSeek Search API] Error: {e}")
+                api_failed = True
+                break
+
+        if api_failed:
+            return self._search_deepseek_chat_tool(query, count=count, days=days)
+        return []
+
+    def _search_deepseek_chat_tool(self, query: str, count: int = 5, days: int = 3) -> list[dict]:
+        """Fallback: use DeepSeek Chat Completions native deepseek_web_search tool."""
+        search_model = self.model_id
+        if "flash" not in search_model.lower():
+            search_model = "deepseek-flash"
+        today = datetime.now().strftime("%Y-%m-%d")
+        prompt = (
+            f"今天是 {today}。请使用联网搜索查找最多 {count} 条最近 {days} 天内关于「{query}」的新闻或热议文章。"
+            "只输出合法 JSON 数组，不要附加任何解释或 markdown 文本。"
+            '每项包含字段: {"title": "", "summary": "", "url": "", "date": "YYYY-MM-DD", "source": ""}。'
+        )
+        try:
+            resp = self.client.chat.completions.create(
+                model=search_model,
+                messages=[{"role": "user", "content": prompt}],
+                extra_body={"tools": [{"type": "deepseek_web_search", "name": "deepseek_web_search"}]},
+                timeout=25.0,
+            )
+            raw = (resp.choices[0].message.content or "").strip()
+            items = self._parse_json_array(raw)
+            normalized = []
+            for item in items[:count]:
+                if not isinstance(item, dict):
+                    continue
+                title = str(item.get("title") or "").strip()
+                summary = str(item.get("summary") or "").strip().replace("\n", " ")
+                if len(summary) > 350:
+                    summary = summary[:350] + "..."
+                url = self._clean_url(str(item.get("url") or ""))
+                date_str = str(item.get("date") or "")[:10]
+                source = str(item.get("source") or "").strip()
+                if title:
+                    normalized.append({
+                        "title": title,
+                        "summary": summary,
+                        "url": url,
+                        "date": date_str,
+                        "source": source,
+                    })
+            return normalized
+        except Exception as e:
+            print(f"⚠️ [DeepSeek Web Tool Fallback] Error: {e}")
+            return []
+
+    def _search_gemini(self, query: str, count: int = 5, days: int = 3) -> list[dict]:
+        """Search the web using Gemini native Google Search grounding."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        prompt = (
+            f"今天是 {today}。请搜索最近 {days} 天内关于「{query}」的最新新闻或热议内容（最多 {count} 条）。"
+            "只输出合法 JSON 数组，不要附加任何解释。"
+            '每项包含字段: {"title": "", "summary": "", "url": "", "date": "YYYY-MM-DD", "source": ""}。'
+        )
+        try:
+            from google.genai import types
+            resp = self.client.models.generate_content(
+                model=self.model_id,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.4,
+                ),
+            )
+            raw = (resp.text or "").strip()
+            items = self._parse_json_array(raw)
+
+            # Collect backup URLs from grounding metadata chunks
+            chunk_urls = []
+            candidates = getattr(resp, "candidates", None) or []
+            if candidates:
+                gm = getattr(candidates[0], "grounding_metadata", None)
+                chunks = getattr(gm, "grounding_chunks", None) if gm else None
+                if chunks:
+                    for c in chunks:
+                        web = getattr(c, "web", None)
+                        uri = getattr(web, "uri", "") if web else ""
+                        if uri:
+                            resolved = self._resolve_redirect_url(uri)
+                            if resolved and resolved not in chunk_urls:
+                                chunk_urls.append(resolved)
+
+            normalized = []
+            for idx, item in enumerate(items[:count]):
+                if not isinstance(item, dict):
+                    continue
+                title = str(item.get("title") or "").strip()
+                summary = str(item.get("summary") or "").strip().replace("\n", " ")
+                if len(summary) > 350:
+                    summary = summary[:350] + "..."
+                url = self._resolve_redirect_url(str(item.get("url") or ""))
+                if not url and idx < len(chunk_urls):
+                    url = chunk_urls[idx]
+                date_str = str(item.get("date") or "")[:10]
+                source = str(item.get("source") or "").strip()
+                if title:
+                    normalized.append({
+                        "title": title,
+                        "summary": summary,
+                        "url": url,
+                        "date": date_str,
+                        "source": source,
+                    })
+            return normalized
+        except Exception as e:
+            print(f"⚠️ [Gemini Google Search] Error: {e}")
+            return []
 
     def list_my_models(self):
         """List available models for the current API key."""

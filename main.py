@@ -1,3 +1,6 @@
+import os
+import re
+import json
 import time
 import random
 import chromadb
@@ -10,15 +13,15 @@ import config
 
 class TwinEnhancements:
     @staticmethod
-    def apply_typo(text, probability=None):
-        if probability is None:
-            probability = getattr(config, 'TYPO_PROBABILITY', 0.005)
-        if len(text) < 2 or random.random() > probability:
+    def _typo_single_line(text: str, probability: float) -> str:
+        if len(text) < 2 or "http://" in text or "https://" in text:
+            return text
+        if random.random() > probability:
             return text
         text_list = list(text)
         typo_type = random.choice(['swap', 'double', 'skip'])
         idx = random.randint(0, len(text_list) - 2)
-        
+
         if typo_type == 'swap':
             text_list[idx], text_list[idx+1] = text_list[idx+1], text_list[idx]
         elif typo_type == 'double':
@@ -28,20 +31,43 @@ class TwinEnhancements:
         return "".join(text_list)
 
     @staticmethod
+    def apply_typo(text, probability=None):
+        if probability is None:
+            probability = getattr(config, 'TYPO_PROBABILITY', 0.005)
+        if not text:
+            return text
+        if "\n" in text:
+            lines = text.split("\n")
+            return "\n".join(TwinEnhancements._typo_single_line(line, probability) for line in lines)
+        return TwinEnhancements._typo_single_line(text, probability)
+
+    @staticmethod
     def get_proactive_topic(collection):
+        memories = TwinEnhancements.get_random_memories(collection, n=1)
+        return memories[0] if memories else None
+
+    @staticmethod
+    def get_random_memories(collection, n: int = 3) -> list[str]:
         try:
             count = collection.count()
             if count == 0:
-                return None
-            random_index = random.randint(0, count - 1)
-            random_memory = collection.get(limit=1, offset=random_index)
-            documents = random_memory.get('documents', [])
-            if documents:
-                return documents[0].replace("passage: ", "").strip()
-            return None
+                return []
+            sample_size = min(n, count)
+            indices = random.sample(range(count), sample_size)
+            memories = []
+            seen = set()
+            for idx in indices:
+                random_memory = collection.get(limit=1, offset=idx)
+                documents = random_memory.get('documents', [])
+                if documents:
+                    clean = documents[0].replace("passage: ", "").strip()
+                    if clean and clean not in seen:
+                        seen.add(clean)
+                        memories.append(clean)
+            return memories
         except Exception as e:
-            print(f"⚠️ Failed to retrieve proactive topic: {e}")
-            return None
+            print(f"⚠️ Failed to retrieve random memories: {e}")
+            return []
 
 class DiscordTwin:
     def __init__(self, api_key=None, target_user=None, friend_name=None):
@@ -215,12 +241,280 @@ class DiscordTwin:
         except Exception as e:
             print(f"⚠️ Failed to process dynamic memory: {e}")
 
-    async def generate_group_proactive_message(self, channel_name="群聊"):
-        """Generate a proactive ice-breaker message for a specific Discord group/server channel."""
-        memory = TwinEnhancements.get_proactive_topic(self.db)
+    def _load_proactive_history(self) -> list[dict]:
+        path = getattr(config, 'PROACTIVE_HISTORY_PATH', os.path.join(config.BASE_DIR, 'proactive_history.json'))
+        if not os.path.exists(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except Exception as e:
+            print(f"⚠️ [Proactive] Failed to load proactive history: {e}")
+            return []
+
+    def _save_proactive_history(self, entry: dict):
+        path = getattr(config, 'PROACTIVE_HISTORY_PATH', os.path.join(config.BASE_DIR, 'proactive_history.json'))
+        history = self._load_proactive_history()
+        history.append(entry)
+        history = history[-30:]
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(history, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"⚠️ [Proactive] Failed to save proactive history: {e}")
+
+    def _pick_persona_search_query(self, persona_text: str, sample_memories: list[str], recent_history: list[dict]) -> str:
+        """Generate one fresh, persona-aligned search query inspired by persona and recent memories."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        memories_block = "\n---\n".join(sample_memories[:3]) if sample_memories else "(暂无记忆样本)"
+        avoid_items = []
+        for h in recent_history[-8:]:
+            if h.get("query"):
+                avoid_items.append(h["query"])
+            if h.get("title"):
+                avoid_items.append(h["title"][:24])
+        avoid_block = "、".join(avoid_items) if avoid_items else "无"
+
+        prompt = f"""
+你正在为一个真实群友角色挑选今天刷手机时可能会感兴趣的新鲜话题搜索词。
+
+[今天日期]: {today}
+
+[角色人设]:
+{persona_text}
+
+[随机抽样的几段过往聊天记忆（仅作兴趣参考，不要直接照抄）]:
+{memories_block}
+
+[最近已经聊过/搜过的话题（请避开重复）]:
+{avoid_block}
+
+任务要求：
+1. 根据人设中的兴趣领域和过往记忆，选**一个**具体、接地气、适合拿来跟朋友吐槽或分享的最新现实话题/新闻方向（例如某类新动向、新发布、联动、行业趣闻、科技/娱乐/生活热点等，完全贴合人设）。
+2. 避免过于官方、枯燥的政务通告或地方新闻通稿关键词。
+3. 直接输出一条简短的中文搜索词（4~12 个字/关键词，空格分隔），不要加引号、序号、日期参数或任何解释。
+"""
+        try:
+            query = (self.brain.generate_text(prompt) or "").strip()
+            query = re.sub(r'^["\'`“”‘’]+|["\'`“”‘’]+$', '', query.splitlines()[0]).strip()
+            if query:
+                return query
+        except Exception as e:
+            print(f"⚠️ [Proactive] Failed to generate persona search query: {e}")
+        return "最新 热门 趣闻"
+
+    def _select_best_article(self, persona_text: str, articles: list[dict], recent_history: list[dict]) -> dict | None:
+        """Filter out already-shared/bureaucratic items and let the LLM pick the best fit for the persona."""
+        if not articles:
+            return None
+
+        seen_urls = {h.get("url") for h in recent_history if h.get("url")}
+        seen_titles = {h.get("title") for h in recent_history if h.get("title")}
+
+        fresh = [
+            a for a in articles
+            if a.get("title")
+            and a.get("title") not in seen_titles
+            and (not a.get("url") or a.get("url") not in seen_urls)
+        ]
+        if not fresh:
+            return None
+
+        # Deprioritize dry government press release domains if other options exist
+        non_gov = [a for a in fresh if ".gov.cn" not in (a.get("url") or "").lower()]
+        candidates = (non_gov if non_gov else fresh)[:5]
+
+        if len(candidates) == 1:
+            return candidates[0]
+
+        listing = "\n".join(
+            f"[{i}] {a.get('title', '')} | 来源: {a.get('source', '未知')} | 日期: {a.get('date', '未知')}\n    摘要: {a.get('summary', '')[:140]}"
+            for i, a in enumerate(candidates)
+        )
+        prompt = f"""
+[角色人设]:
+{persona_text}
+
+[候选新闻列表]:
+{listing}
+
+请从中挑选**最符合该角色兴趣、最有梗或最适合随口发进朋友群聊天**的一条新闻。
+只输出对应的数字编号（0 到 {len(candidates) - 1}），不要输出其他任何字符。
+"""
+        try:
+            raw_choice = (self.brain.generate_text(prompt) or "").strip()
+            m = re.search(r'\d+', raw_choice)
+            if m:
+                idx = int(m.group(0))
+                if 0 <= idx < len(candidates):
+                    return candidates[idx]
+        except Exception as e:
+            print(f"⚠️ [Proactive] Failed to rank articles: {e}")
+
+        return candidates[0]
+
+    async def _generate_news_proactive_message(self, channel_name="群聊", share_link: bool | None = None) -> tuple[str | None, dict]:
+        """Search live persona-aligned news, link it with ChromaDB memories, and craft a natural proactive message."""
+        persona_text = self.get_persona()
+        persona_text = persona_text.replace("{{FRIEND_NAME}}", self.friend_name)
+        persona_text = persona_text.replace("{{TARGET_USER_NAME}}", self.target_user)
+
+        recent_history = self._load_proactive_history()
+        sample_memories = await asyncio.to_thread(TwinEnhancements.get_random_memories, self.db, 3)
+        query = await asyncio.to_thread(self._pick_persona_search_query, persona_text, sample_memories, recent_history)
+        news_days = getattr(config, 'PROACTIVE_NEWS_DAYS', 3)
+        print(f"🔎 [Proactive News] Query: {query} (window: {news_days}d)")
+
+        articles = await asyncio.to_thread(self.brain.search_web, query, 6, news_days)
+        selected = await asyncio.to_thread(self._select_best_article, persona_text, articles, recent_history)
+        if not selected:
+            print(f"⚠️ [Proactive News] No fresh suitable article found for query: {query}")
+            return None, {
+                "mode": "news_fallback",
+                "provider": self.brain.provider,
+                "model": self.brain.model_id,
+                "query": query,
+                "article": None,
+                "shared_link": False,
+                "memory_count": 0,
+            }
+
+        # Memory linkage: retrieve semantically related past conversations from ChromaDB
+        retrieval_seed = f"{selected.get('title', '')} {selected.get('summary', '')[:80]}"
+        few_shot_examples = await asyncio.to_thread(self.get_few_shot_examples, retrieval_seed, self.friend_name)
+
+        has_url = bool(selected.get("url"))
+        if share_link is not None:
+            will_share_link = bool(share_link) and has_url
+        else:
+            share_prob = getattr(config, 'PROACTIVE_SHARE_LINK_PROBABILITY', 0.5)
+            will_share_link = has_url and (random.random() < share_prob)
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        memory_block = ""
+        if few_shot_examples:
+            memory_block = (
+                "\n[你过往在类似话题下的真实聊天记忆与说话风格（可自然带出相关回忆或口吻，切勿生硬拼凑）]:\n"
+                "---\n"
+                + "\n\n".join(f"记忆 {i+1}:\n{ex}" for i, ex in enumerate(few_shot_examples))
+                + "\n---\n"
+            )
+
+        if will_share_link:
+            link_rule = (
+                "本次模式为【分享文章链接 + 随口评价】：\n"
+                "- 系统会自动帮你把这篇文章的真实链接单独发一条消息，你**绝对不要自己写出任何 URL 或网址**。\n"
+                "- 请只输出 1~2 行简短吐槽、感想或想说的点（每行最多 35 个字），像刚把链接甩进群里顺嘴补了一句。"
+            )
+        else:
+            link_rule = (
+                "本次模式为【不贴链接，直接口头开聊】：\n"
+                "- **绝对不要粘贴任何 URL、网址或来源链接**。\n"
+                "- 像刷手机看到一条消息顺手在群里提一嘴，结合自己的兴趣或过往记忆自然开聊，输出 1~3 行短消息（每行最多 35 个字）。"
+            )
+
+        prompt = f"""
+{persona_text}
+
+【场景】：今天是 {today}。你在 Discord 群聊（频道：{channel_name}）里，群里很久没人说话了。
+你刚刷到一条符合你兴趣的新消息：
+---
+标题：{selected.get('title', '')}
+来源：{selected.get('source', '未知')} | 日期：{selected.get('date', '未知')}
+内容摘要：{selected.get('summary', '')}
+---
+{memory_block}
+【发言要求（严格遵守）】：
+1. {link_rule}
+2. 若记忆里确实有相关内容或以前聊过的梗，可以极自然地顺嘴提一下；如果记忆与新闻不太相关，就只模仿记忆里的简短说话节奏，**绝对不要硬凑八竿子打不着的旧账**。
+3. 严禁写成新闻播报、摘要搬运或“大家好今天有个新闻”。要像真实群友随口发消息。
+4. 绝大多数时候（80%以上）用纯文字，不要滥用 emoji，严禁把第一行单发 emoji 当模板，严禁复读“草”、“笑死”、“确实”。
+5. 每行是一条独立发送的消息，直接输出内容本身，不要带序号、引号或任何解释。
+"""
+        try:
+            raw_reply = await asyncio.to_thread(self.brain.generate_text, prompt)
+            raw_lines = [l.strip() for l in (raw_reply or "").strip().splitlines() if l.strip()]
+            # Remove any accidental URLs generated by the LLM
+            comment_lines = []
+            for l in raw_lines:
+                cleaned = re.sub(r'https?://\S+', '', l).strip()
+                cleaned = re.sub(r'^(?:[0-9]+[.)、\s]+|[-*•]\s*)', '', cleaned).strip()
+                if cleaned:
+                    comment_lines.append(self.enhancements.apply_typo(cleaned))
+
+            if will_share_link:
+                comment_lines = comment_lines[:3]
+                article_url = selected["url"]
+                if not comment_lines:
+                    final_lines = [article_url]
+                elif len(comment_lines) >= 2 and random.random() < 0.3:
+                    # Teaser first, then URL, then follow-up comment
+                    final_lines = [comment_lines[0], article_url] + comment_lines[1:]
+                else:
+                    # URL first, then quick comment(s)
+                    final_lines = [article_url] + comment_lines
+            else:
+                final_lines = comment_lines[:4]
+
+            final_lines = final_lines[:5]
+            if not final_lines:
+                return None, {"mode": "news_empty", "query": query, "article": selected}
+
+            self._save_proactive_history({
+                "url": selected.get("url", ""),
+                "title": selected.get("title", ""),
+                "query": query,
+                "timestamp": datetime.now().isoformat(),
+            })
+
+            meta = {
+                "mode": "news",
+                "provider": self.brain.provider,
+                "model": self.brain.model_id,
+                "query": query,
+                "article": selected,
+                "shared_link": will_share_link,
+                "memory_count": len(few_shot_examples),
+            }
+            return "\n".join(final_lines), meta
+        except Exception as e:
+            print(f"⚠️ [Proactive News] Failed to generate message: {e}")
+            return None, {"mode": "news_error", "query": query, "article": selected}
+
+    async def generate_group_proactive_message(self, channel_name="群聊", mode="auto", share_link: bool | None = None, return_meta: bool = False):
+        """
+        Generate a proactive ice-breaker message for a Discord group/server channel.
+        mode: "auto" (weighted by PROACTIVE_NEWS_PROBABILITY), "news", or "memory".
+        """
+        chosen_mode = (mode or "auto").lower().strip()
+        if chosen_mode == "auto":
+            news_prob = getattr(config, 'PROACTIVE_NEWS_PROBABILITY', 0.7)
+            chosen_mode = "news" if random.random() < news_prob else "memory"
+
+        if chosen_mode == "news":
+            reply, meta = await self._generate_news_proactive_message(channel_name=channel_name, share_link=share_link)
+            if reply:
+                return (reply, meta) if return_meta else reply
+            print("ℹ️ [Proactive] News mode produced no output; falling back to memory mode.")
+            fallback_from = meta.get("query", "")
+        else:
+            fallback_from = ""
+
+        # Pure memory mode
+        memory = await asyncio.to_thread(TwinEnhancements.get_proactive_topic, self.db)
         if not memory:
             print("⚠️ [Proactive] No memory found in database for proactive topic.")
-            return None
+            empty_meta = {
+                "mode": "memory",
+                "provider": self.brain.provider,
+                "model": self.brain.model_id,
+                "query": fallback_from,
+                "article": None,
+                "shared_link": False,
+                "memory_count": 0,
+            }
+            return (None, empty_meta) if return_meta else None
 
         persona_text = self.get_persona()
         persona_text = persona_text.replace("{{FRIEND_NAME}}", self.friend_name)
@@ -236,19 +530,43 @@ class DiscordTwin:
 ---
 
 【任务指示】：
-1. 请完全保持你的角色人设与说话口吻，在群里主动发一句话打破冷场（可以是一句吐槽、分享一件趣事、提出一个和回忆相关的简短话题，或者像日常一样随口咕哝一句）。
-2. 极其自然、口语化，符合你的极简/日常风格，字数不要太长。
-3. 绝对不要像AI助手或客服，不要打招呼说“大家好”，要像一个真实群友随口发言。
-4. 直接输出你要发送的内容，不要附加任何解释或引号。
+1. 请完全保持你的角色人设与说话口吻，在群里主动发 1~3 句短消息打破冷场（每行一条，每行最多 35 个字）。
+2. 极其自然、口语化，符合你的日常打字节奏，大多数时候（80%以上）纯文字，不要滥用 emoji。
+3. 绝对不要像 AI 助手或客服，不要打招呼说“大家好”，要像一个真实群友随口发言。
+4. 直接输出你要发送的内容，不要附加任何解释、序号或引号。
 """
         try:
             reply = await asyncio.to_thread(self.brain.generate_text, prompt)
             if reply:
-                reply = self.enhancements.apply_typo(reply.strip())
-            return reply
+                lines = [l.strip() for l in reply.strip().splitlines() if l.strip()]
+                cleaned_lines = []
+                for l in lines[:3]:
+                    c = re.sub(r'^(?:[0-9]+[.)、\s]+|[-*•]\s*)', '', l).strip()
+                    if c:
+                        cleaned_lines.append(self.enhancements.apply_typo(c))
+                reply = "\n".join(cleaned_lines) if cleaned_lines else None
+            meta = {
+                "mode": "memory_fallback" if fallback_from else "memory",
+                "provider": self.brain.provider,
+                "model": self.brain.model_id,
+                "query": fallback_from,
+                "article": None,
+                "shared_link": False,
+                "memory_count": 1,
+            }
+            return (reply, meta) if return_meta else reply
         except Exception as e:
             print(f"⚠️ [Proactive] Failed to generate group proactive message: {e}")
-            return None
+            err_meta = {
+                "mode": "memory_error",
+                "provider": self.brain.provider,
+                "model": self.brain.model_id,
+                "query": fallback_from,
+                "article": None,
+                "shared_link": False,
+                "memory_count": 0,
+            }
+            return (None, err_meta) if return_meta else None
 
     def check_proactive_mode(self, force=False):
         """Legacy 1-on-1 proactive check method (primarily for local CLI test mode)."""

@@ -250,6 +250,44 @@ class EchoMirrorBot(discord.Client):
             self.proactive_task.cancel()
         await super().close()
 
+    async def _send_burst_messages(self, channel, reply_text: str, debug_header: str = None, log_label: str = "Sent"):
+        """Split a multi-line reply into natural Discord message bursts (max 5 lines)."""
+        raw_lines = [l.strip() for l in (reply_text or "").strip().split('\n') if l.strip()]
+        clean_lines = []
+        for l in raw_lines:
+            if l.startswith(("http://", "https://")):
+                clean_lines.append(l)
+            else:
+                cleaned = re.sub(r'^(?:[0-9]+[.)、\s]+|[-*•]\s*)', '', l).strip()
+                if cleaned:
+                    clean_lines.append(cleaned)
+        clean_lines = clean_lines[:5]
+
+        # Dampen excessive AI habit of prepending a standalone emoji on every reply (never touch URLs)
+        if len(clean_lines) > 1 and not clean_lines[0].startswith(("http://", "https://")) and is_standalone_emoji(clean_lines[0]):
+            first_token = clean_lines[0]
+            keep_prob = 0.05 if '🤔' in first_token else 0.15
+            if random.random() > keep_prob:
+                print(f"🧹 [Filter] Suppressed repetitive standalone emoji prefix: {first_token}")
+                clean_lines = clean_lines[1:]
+
+        if not clean_lines and reply_text and reply_text.strip():
+            clean_lines = [reply_text.strip()]
+
+        for i, line in enumerate(clean_lines):
+            if i == 0 and debug_header:
+                send_text = f"{debug_header}{line}"
+            else:
+                send_text = line
+
+            if i > 0:
+                burst_wait = min(max(len(line) * 0.08 + random.uniform(0.6, 1.4), 0.8), 2.5)
+                async with channel.typing():
+                    await asyncio.sleep(burst_wait)
+
+            await channel.send(send_text)
+            print(f"📤 [{channel}] {log_label} [{i+1}/{len(clean_lines)}]: {line}")
+
     async def proactive_group_check_loop(self):
         """Background loop: Periodically check if the configured group channel has been idle and initiate conversation."""
         await self.wait_until_ready()
@@ -291,15 +329,24 @@ class EchoMirrorBot(discord.Client):
                 if idle_hours >= idle_threshold_hours:
                     print(f"🚨 [Proactive] #{channel_name} idle for {idle_hours:.2f}h >= {idle_threshold_hours}h threshold. Generating proactive message...")
                     
-                    proactive_text = await twin.generate_group_proactive_message(channel_name=channel_name)
+                    proactive_text, meta = await twin.generate_group_proactive_message(
+                        channel_name=channel_name,
+                        mode="auto",
+                        return_meta=True
+                    )
+                    article_info = meta.get("article") or {}
+                    print(
+                        f"🗞️ [Proactive] Mode={meta.get('mode')} | Query={meta.get('query', '')!r} | "
+                        f"Title={article_info.get('title', '')!r} | SharedLink={meta.get('shared_link')} | "
+                        f"Memories={meta.get('memory_count', 0)}"
+                    )
                     if proactive_text:
                         async with channel.typing():
                             delay = random.uniform(config.AUTO_REPLY_DELAY_MIN, config.AUTO_REPLY_DELAY_MAX)
                             print(f"⏳ [Proactive] Simulating typing delay: {delay:.1f}s")
                             await asyncio.sleep(delay)
-                            await channel.send(proactive_text)
-                            print(f"📤 [Proactive] Sent to #{channel_name}: {proactive_text}\n")
-                            twin.last_interaction_time = datetime.now()
+                        await self._send_burst_messages(channel, proactive_text, log_label="Proactive")
+                        twin.last_interaction_time = datetime.now()
                 else:
                     # Debug log periodically
                     pass
@@ -321,6 +368,11 @@ class EchoMirrorBot(discord.Client):
             "• `!model list` : 查看支持的所有模型清单（DeepSeek / Gemini）\n"
             "• `!model <模型名称>` : 实时无缝切换模型（例如：`!model gemini-3.8-flash` 或 `!model deepseek-chat`）\n"
             "• `!model deepseek` / `!model gemini` : 快捷切换服务商平台\n\n"
+            "🗞️ **主动发言测试 (`!proactive`)**\n"
+            "• `!proactive` : 按默认比例随机触发一次主动发言（新闻+记忆 或 纯回忆）\n"
+            "• `!proactive news` : 强制触发「人设相关新闻 + 记忆」主动发言\n"
+            "• `!proactive link` / `!proactive nolink` : 强制测试「带链接分享」或「纯口头开聊」模式\n"
+            "• `!proactive memory` : 强制触发「纯翻旧账/回忆」模式\n\n"
             "🛠️ **调试模式 (`!debug`)**\n"
             "• `!debug` : 快捷反转调试模式开关\n"
             "• `!debug on` : 开启调试模式（Bot 发言前会附带其解析到的文字、链接及图片内容）\n"
@@ -331,7 +383,7 @@ class EchoMirrorBot(discord.Client):
         )
 
     async def _handle_bot_command(self, message, raw_cmd: str):
-        """Handle administrator and utility commands (!model, !debug, !help)"""
+        """Handle administrator and utility commands (!model, !debug, !proactive, !help)"""
         parts = raw_cmd.strip().split()
         cmd = parts[0].lstrip("!！").lower()
         args = parts[1:] if len(parts) > 1 else []
@@ -343,7 +395,7 @@ class EchoMirrorBot(discord.Client):
             await message.channel.send(help_text)
             return
 
-        # For admin commands (!model, !debug), verify permission
+        # For admin commands (!model, !debug, !proactive), verify permission
         if message.author.id not in ALLOWED_PRIVATE_IDS:
             print(f"🚫 [Command Denied] User {message.author} ({message.author.id}) attempted to run admin command: {raw_cmd}")
             await message.channel.send("⛔ 权限不足：只有管理员可使用此指令。")
@@ -360,6 +412,49 @@ class EchoMirrorBot(discord.Client):
                 target_model = args[0]
                 success, reply_msg = twin.brain.switch_model(target_model)
                 await message.channel.send(reply_msg)
+
+        elif cmd == "proactive":
+            lower_args = [a.lower() for a in args]
+            mode = "auto"
+            share_link = None
+            if "memory" in lower_args or "mem" in lower_args:
+                mode = "memory"
+            elif "news" in lower_args:
+                mode = "news"
+            if "link" in lower_args:
+                mode = "news"
+                share_link = True
+            elif "nolink" in lower_args:
+                mode = "news"
+                share_link = False
+
+            channel_name = getattr(message.channel, 'name', '私聊测试')
+            async with message.channel.typing():
+                reply_text, meta = await twin.generate_group_proactive_message(
+                    channel_name=channel_name,
+                    mode=mode,
+                    share_link=share_link,
+                    return_meta=True
+                )
+
+            if not reply_text:
+                await message.channel.send("⚠️ 生成主动发言失败，请查看后台日志。")
+                return
+
+            debug_header = None
+            if getattr(config, 'DEBUG_MODE', False):
+                article = meta.get("article") or {}
+                lines = [
+                    f"模式: `{meta.get('mode')}` | 模型: `{meta.get('provider')}` (`{meta.get('model')}`)",
+                    f"搜索词: `{meta.get('query') or '无'}` | 关联记忆数: `{meta.get('memory_count', 0)}` | 附带链接: `{meta.get('shared_link')}`",
+                ]
+                if article.get("title"):
+                    lines.append(f"新闻: {article.get('title')} ({article.get('source', '未知')}, {article.get('date', '未知')})")
+                if article.get("url"):
+                    lines.append(f"来源URL: <{article.get('url')}>")
+                debug_header = "> 🛠️ **[DEBUG 主动发言]**\n> " + "\n> ".join(lines) + "\n\n"
+
+            await self._send_burst_messages(message.channel, reply_text, debug_header=debug_header, log_label="ProactiveTest")
 
         elif cmd == "debug":
             if not args:
@@ -507,45 +602,15 @@ class EchoMirrorBot(discord.Client):
                     background_history=history_text
                 )
                 
-                # Split reply into separate message bursts (clean lines & limit to max 5)
-                raw_lines = [l.strip() for l in (reply or "").strip().split('\n') if l.strip()]
-                clean_lines = []
-                for l in raw_lines:
-                    cleaned = re.sub(r'^(?:[0-9]+[.)、\s]+|[-*•]\s*)', '', l).strip()
-                    if cleaned:
-                        clean_lines.append(cleaned)
-                clean_lines = clean_lines[:5]
-
-                # Dampen excessive AI habit of prepending a standalone emoji on every reply
-                if len(clean_lines) > 1 and is_standalone_emoji(clean_lines[0]):
-                    first_token = clean_lines[0]
-                    keep_prob = 0.05 if '🤔' in first_token else 0.15
-                    if random.random() > keep_prob:
-                        print(f"🧹 [Filter] Suppressed repetitive standalone emoji prefix: {first_token}")
-                        clean_lines = clean_lines[1:]
-
-                if not clean_lines and reply and reply.strip():
-                    clean_lines = [reply.strip()]
-
                 delay = random.uniform(config.AUTO_REPLY_DELAY_MIN, config.AUTO_REPLY_DELAY_MAX)
                 print(f"⏳ [{message.channel}] Simulating initial typing: {delay:.1f}s")
                 await asyncio.sleep(delay)
 
-                for i, line in enumerate(clean_lines):
-                    # Attach debug header to the first message if DEBUG_MODE is True
-                    if i == 0 and getattr(config, 'DEBUG_MODE', False):
-                        debug_header = f"> 🛠️ **[DEBUG 看到的内容]**\n> {processed_input.replace(chr(10), chr(10) + '> ')}\n\n"
-                        send_text = f"{debug_header}{line}"
-                    else:
-                        send_text = line
+                debug_header = None
+                if getattr(config, 'DEBUG_MODE', False):
+                    debug_header = f"> 🛠️ **[DEBUG 看到的内容]**\n> {processed_input.replace(chr(10), chr(10) + '> ')}\n\n"
 
-                    if i > 0:
-                        burst_wait = min(max(len(line) * 0.08 + random.uniform(0.6, 1.4), 0.8), 2.5)
-                        async with message.channel.typing():
-                            await asyncio.sleep(burst_wait)
-
-                    await message.channel.send(send_text)
-                    print(f"📤 [{message.channel}] Replied [{i+1}/{len(clean_lines)}]: {line}")
+                await self._send_burst_messages(message.channel, reply, debug_header=debug_header, log_label="Replied")
         finally:
             self.is_responding[channel_id] = False
 

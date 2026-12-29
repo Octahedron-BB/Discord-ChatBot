@@ -73,6 +73,10 @@ AUTO_REPLY_DELAY_MAX = 10.0  # seconds (for testing, adjust for production)
 # Proactive Mode
 PROACTIVE_IDLE_TIME = float(os.getenv("PROACTIVE_IDLE_TIME", "24"))  # hours before proactive mode triggers
 PROACTIVE_CHECK_INTERVAL = int(os.getenv("PROACTIVE_CHECK_INTERVAL", "900"))  # seconds between checks (15 min)
+PROACTIVE_NEWS_PROBABILITY = float(os.getenv("PROACTIVE_NEWS_PROBABILITY", "0.7"))  # probability of news+memory over pure memory
+PROACTIVE_SHARE_LINK_PROBABILITY = float(os.getenv("PROACTIVE_SHARE_LINK_PROBABILITY", "0.5"))  # probability of attaching article URL
+PROACTIVE_NEWS_DAYS = int(os.getenv("PROACTIVE_NEWS_DAYS", "3"))  # recency window in days
+PROACTIVE_HISTORY_PATH = os.getenv("PROACTIVE_HISTORY_PATH", os.path.join(BASE_DIR, "proactive_history.json"))
 
 # Vector DB Configuration
 DB_PATH = os.getenv("DB_PATH", os.path.join(BASE_DIR, "discord_memory_db"))
